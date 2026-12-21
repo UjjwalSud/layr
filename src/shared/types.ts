@@ -128,7 +128,7 @@ export interface TemporaryTarget {
 }
 export type ContentCommand =
   | { type: "LAYR_GET_STATE" }
-  | { type: "LAYR_ENABLE"; enabled: boolean }
+  | { type: "LAYR_ENABLE"; enabled: boolean; restore?: boolean }
   | { type: "LAYR_CLEAR" }
   | { type: "LAYR_REFRESH" }
   | { type: "LAYR_FREEZE"; frozen: boolean }
@@ -139,6 +139,8 @@ export interface StateEvent {
   type: "LAYR_STATE";
   state: InspectorState;
   snapshotChanged: boolean;
+  /** Inspection stopped because the page is unloading, not because the user turned it OFF. */
+  unloading?: boolean;
 }
 export type SnapshotCommand =
   | { type: "LAYR_GET_SNAPSHOT"; tabId?: number }

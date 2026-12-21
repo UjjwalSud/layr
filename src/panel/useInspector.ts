@@ -19,6 +19,10 @@ export function useInspector() {
   const updates = useRef(0);
   const windowId = useRef<number | undefined>(undefined);
   const sessions = useRef(new Map<number, chrome.runtime.Port>());
+  // Tabs where inspection was ON while this panel was open. A reload tears the
+  // content script down; these reconnect when the new page finishes loading.
+  // Only an explicit OFF (or closing the panel) forgets a tab.
+  const wanted = useRef(new Set<number>());
 
   const watchTab = useCallback((tabId: number) => {
     if (sessions.current.has(tabId)) return;
@@ -50,17 +54,31 @@ export function useInspector() {
     try {
       const next = await command(active.id, { type: "LAYR_GET_STATE" });
       if (version === generation.current && updateVersion === updates.current) {
-        if (next.enabled) watchTab(active.id);
+        if (next.enabled) { watchTab(active.id); wanted.current.add(active.id); }
         setState(next);
       }
     } catch {
+      const reconnect = wanted.current.has(active.id);
+      if (reconnect && active.status === "complete") {
+        try {
+          // Host permissions cover local dev servers; elsewhere this fails
+          // without a fresh toolbar click and falls back to the access hint.
+          const next = await enableTab(active.id, true);
+          if (version === generation.current) {
+            watchTab(active.id);
+            setState(next);
+          }
+          return;
+        } catch { /* Fall back to the saved snapshot and access hint. */ }
+      }
       try {
         const saved = await savedState(active.id);
         if (version === generation.current && updateVersion === updates.current) setState(saved);
       } catch {
         // The access hint below also covers an unavailable session snapshot.
       } finally {
-        if (version === generation.current) setError(pageError(active.url));
+        // While a reconnecting tab is still loading, don't flash the hint.
+        if (version === generation.current && !(reconnect && active.status !== "complete")) setError(pageError(active.url));
       }
     }
   }, [watchTab]);
@@ -82,8 +100,12 @@ export function useInspector() {
         sender.tab?.id !== undefined &&
         sender.tab.windowId === windowId.current &&
         sender.frameId === 0
-      )
+      ) {
         watchTab(sender.tab.id);
+        wanted.current.add(sender.tab.id);
+      } else if (message.type === "LAYR_STATE" && !message.state.enabled && !message.unloading && sender.tab?.id !== undefined && sender.frameId === 0)
+        // OFF from any panel stops reconnection in every panel.
+        wanted.current.delete(sender.tab.id);
       if (
         message.type === "LAYR_STATE" &&
         sender.tab?.id === currentTab.current &&
@@ -125,6 +147,7 @@ export function useInspector() {
   async function run(message: ContentCommand) {
     const id = currentTab.current;
     if (id === undefined || busy) return;
+    if (message.type === "LAYR_ENABLE" && !message.enabled) wanted.current.delete(id);
     setBusy(true);
     try {
       const next =
@@ -132,7 +155,7 @@ export function useInspector() {
           ? await enableTab(id)
           : await command(id, message);
       if (currentTab.current === id) {
-        if (next.enabled) watchTab(id);
+        if (next.enabled) { watchTab(id); wanted.current.add(id); }
         setState(next);
         setError("");
       }

@@ -1,6 +1,7 @@
 import type { CSSVariable, Declaration, SourceRule, VariableDefinition } from "../shared/types";
 import { variableReferences } from "../shared/variables";
 import { isSensitiveName } from "./privacy";
+import { compareLayers, compareRanks, specificity, UNLAYERED, type LayerRank } from "./selectors";
 
 export interface VariableScope {
   element: Element;
@@ -8,31 +9,13 @@ export interface VariableScope {
   inline: Declaration[];
   rules: SourceRule[];
 }
-const compare = (a: number[], b: number[]) => {
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
-  return 0;
-};
+type Ranked = { definition: VariableDefinition; rank: number[] | null; important: boolean; inline: boolean; layer: LayerRank; order: number };
+// Importance, then inline styles, then cascade layers, then specificity, then order.
+const precedence = (a: Ranked, b: Ranked) => (Number(a.important) - Number(b.important)) || (Number(a.inline) - Number(b.inline)) ||
+  compareLayers(a.layer, b.layer, a.important) || compareRanks(a.rank!, b.rank!) || (a.order - b.order);
 
-// A deliberately small specificity grammar handles ordinary theme selectors,
-// including :root and attributes. Unsupported syntax keeps provenance uncertain.
-function specificity(selector: string, element: Element): number[] | null {
-  const ranks: number[][] = [];
-  // A comma in an attribute string must not be mistaken for a selector list.
-  if (/[\\()|]/.test(selector) || /\[[^\]]*,/.test(selector)) return null;
-  for (const part of selector.split(",")) {
-    let text = part;
-    let attributes = 0, pseudos = 0;
-    text = text.replace(/\[(?:[^\]"']|"[^"]*"|'[^']*')*\]/g, () => { attributes++; return ""; });
-    text = text.replace(/:(root|hover|focus-visible|focus-within|focus|active|disabled|checked|enabled|first-child|last-child|only-child|empty)\b/g, () => { pseudos++; return ""; });
-    if (!/^[\w\s.#*>+~-]+$/.test(text.trim() || "*")) return null;
-    if (!element.matches(part)) continue;
-    ranks.push([(text.match(/#/g) || []).length, (text.match(/\./g) || []).length + attributes + pseudos,
-      (text.replace(/[#.][\w-]+/g, "").match(/[a-zA-Z][\w-]*/g) || []).length]);
-  }
-  return ranks.sort(compare).at(-1) || null;
-}
-
-export function captureVariables(computed: CSSStyleDeclaration, scopes: VariableScope[], complete: boolean): CSSVariable[] {
+export function captureVariables(computed: CSSStyleDeclaration, scopes: VariableScope[], complete: boolean,
+  layerOf: (rule: SourceRule) => LayerRank = () => UNLAYERED, nonInherited: Set<string> = new Set()): CSSVariable[] {
   const names = new Set(Array.from(computed).filter((name) => name.startsWith("--")));
   const definitions = new Map<string, VariableDefinition[]>();
   const nearest = new Map<string, "known" | "unknown">();
@@ -41,7 +24,7 @@ export function captureVariables(computed: CSSStyleDeclaration, scopes: Variable
     const animated = style.animationName !== "none" || style.transitionDuration.split(",").some((part) => parseFloat(part) > 0);
     const candidates = scope.rules.flatMap((rule, order) => rule.declarations.map((item) => ({ item, rule, order, inline: false })));
     candidates.push(...scope.inline.map((item) => ({ item, rule: { selector: "element.style", origin: "Inline Style", context: [], declarations: scope.inline }, order: scope.rules.length, inline: true })));
-    const grouped = new Map<string, { definition: VariableDefinition; rank: number[] | null }[]>();
+    const grouped = new Map<string, Ranked[]>();
     for (const { item, rule, order, inline } of candidates) {
       const references = variableReferences(item.value);
       references.forEach(({ name }) => names.add(name));
@@ -57,15 +40,16 @@ export function captureVariables(computed: CSSStyleDeclaration, scopes: Variable
         references: references.map((reference) => ({ ...reference, computedValue: isSensitiveName(reference.name) ? "[redacted]" : style.getPropertyValue(reference.name).trim() || null })),
       };
       const entries = grouped.get(name) || [];
-      entries.push({ definition, rank: rank ? [Number(item.important), Number(inline), ...rank, order] : null });
+      entries.push({ definition, rank, important: item.important, inline, layer: inline ? UNLAYERED : layerOf(rule), order });
       grouped.set(name, entries);
     }
     for (const [name, entries] of grouped) {
-      const uncertain = nearest.get(name) === "unknown" || !complete || animated ||
+      // A registered non-inheriting property never reaches the selection from an ancestor.
+      const uncertain = nearest.get(name) === "unknown" || !complete || animated || (index > 0 && nonInherited.has(name)) ||
         (!nearest.has(name) && style.getPropertyValue(name).trim() !== computed.getPropertyValue(name).trim()) ||
-        entries.some(({ rank, definition }) => !rank || definition.context.some((heading) => /@layer|@import/.test(heading)) || /^(inherit|initial|unset|revert|revert-layer)$/i.test(definition.value.trim()));
+        entries.some(({ rank, definition }) => !rank || definition.context.some((heading) => /@import/.test(heading)) || /^(inherit|initial|unset|revert|revert-layer)$/i.test(definition.value.trim()));
       if (!uncertain) {
-        const winner = [...entries].sort((a, b) => compare(a.rank!, b.rank!)).at(-1)!;
+        const winner = entries.reduce((best, entry) => precedence(entry, best) >= 0 ? entry : best);
         entries.forEach(({ definition }) => { definition.status = !nearest.has(name) && definition === winner.definition ? "nearest" : "overridden"; });
       }
       if (!nearest.has(name)) nearest.set(name, uncertain ? "unknown" : "known");

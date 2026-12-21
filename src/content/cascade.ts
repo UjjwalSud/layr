@@ -1,34 +1,19 @@
 import type { Declaration, SourceRule } from "../shared/types";
+import { compareLayers, compareRanks, specificity, UNLAYERED, type LayerRank } from "./selectors";
 
-// Deliberately restrict specificity to plain type/class/id selectors and combinators.
-// Advanced selectors, layers, incomplete CSSOM, and animations stay unclassified.
-function specificity(selector: string, element: Element): number[] | null {
-  const matches: number[][] = [];
-  for (const part of selector.split(",")) {
-    if (!/^[\w\s.#*>+~-]+$/.test(part)) return null;
-    if (!element.matches(part)) continue;
-    matches.push([
-      (part.match(/#/g) || []).length,
-      (part.match(/\./g) || []).length,
-      (part.replace(/[#.][\w-]+/g, "").match(/[a-zA-Z][\w-]*/g) || []).length,
-    ]);
-  }
-  return matches.sort(compare).at(-1) || null;
-}
-function compare(a: number[], b: number[]): number {
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
-  return 0;
-}
-
-export function classifyDeclarations(element: Element, inline: Declaration[], rules: SourceRule[], complete: boolean) {
+// Specificity covers type/class/id/attribute selectors, escapes and simple
+// pseudo-classes. Cascade layers are ordered by first declaration. Advanced
+// selectors, incomplete CSSOM, imports and animations stay unclassified.
+export function classifyDeclarations(element: Element, inline: Declaration[], rules: SourceRule[], complete: boolean,
+  layerOf: (rule: SourceRule) => LayerRank = () => UNLAYERED) {
   const computed = getComputedStyle(element);
   const animated = computed.animationName !== "none" ||
     computed.transitionDuration.split(",").some((duration) => parseFloat(duration) > 0);
   const candidates = rules.flatMap((rule, order) => rule.declarations.map((item) => ({
-    item, rank: specificity(rule.selector, element), order, inline: 0,
+    item, rank: specificity(rule.selector, element), layer: layerOf(rule), order, inline: 0,
   })));
-  candidates.push(...inline.map((item) => ({ item, rank: [0, 0, 0], order: rules.length, inline: 1 })));
-  const uncertain = !complete || animated || rules.some((rule) => rule.context.some((heading) => /@layer|@import/.test(heading)));
+  candidates.push(...inline.map((item) => ({ item, rank: [0, 0, 0] as number[] | null, layer: UNLAYERED, order: rules.length, inline: 1 })));
+  const uncertain = !complete || animated || rules.some((rule) => rule.context.some((heading) => /@import/.test(heading)));
   const probe = document.createElement("div").style;
   const names = Array.from(computed);
   const entries = candidates.map((candidate) => {
@@ -45,14 +30,19 @@ export function classifyDeclarations(element: Element, inline: Declaration[], ru
   if (uncertain || candidates.some(({ item }) => item.property === "all" ||
       /(^|-)(inline|block)(-|$)/.test(item.property) ||
       /\b(revert|revert-layer)\b/.test(item.value))) return;
-  const winners = new Map<string, typeof entries[number]>();
+  type Entry = typeof entries[number];
+  // Importance, then element-attached (inline) styles, then layers, then
+  // specificity, then source order.
+  const precedence = (a: Entry, b: Entry) =>
+    (Number(a.item.important) - Number(b.item.important)) || (a.inline - b.inline) ||
+    compareLayers(a.layer, b.layer, a.item.important) || compareRanks(a.rank!, b.rank!) || (a.order - b.order);
+  const winners = new Map<string, Entry>();
   const unknown = new Set<string>();
   for (const entry of entries) {
     for (const property of entry.affected) {
       if (!entry.rank) { unknown.add(property); continue; }
       const previous = winners.get(property);
-      const rank = (item: typeof entry) => [Number(item.item.important), item.inline, ...item.rank!, item.order];
-      if (!previous || compare(rank(entry), rank(previous)) >= 0) winners.set(property, entry);
+      if (!previous || precedence(entry, previous) >= 0) winners.set(property, entry);
     }
   }
   for (const entry of entries) {

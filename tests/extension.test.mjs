@@ -506,6 +506,112 @@ test("browser: CSS variables show computed values, accessible sources, fallbacks
   assert.deepEqual(errors, []);
 });
 
+test("browser: dev workflow — cascade layers, nesting, dev-server sources, reload reconnect and HMR reselect", { timeout: 120000 }, async (t) => {
+  const folder = await mkdtemp(path.join(tmpdir(), "layr-dev-test-"));
+  const deep = (inner, depth) => depth ? `<div class="wrap">${deep(inner, depth - 1)}</div>` : inner;
+  // Shaped like Tailwind v4 dev output: layer statement, @property, layered
+  // utilities, escaped class names, nested media and nested &:hover rules.
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end(`<!doctype html><html><head><title>Dev fixture</title>
+      <style data-vite-dev-id="D:/app/src/styles/tailwind.css">
+        @layer theme, base, utilities;
+        @layer theme { :root, :host { --brand: red; } }
+        :root { --brand: blue; }
+        @property --tw-shadow { syntax: "*"; inherits: false; initial-value: none; }
+        @layer base { button { color: red; padding-top: 4px; } }
+        @layer utilities { .text-green { color: green; } .p-4 { padding-top: 16px; } .mt-imp { margin-top: 1px !important; } }
+        .card { color: blue; }
+        .mt-imp { margin-top: 2px !important; }
+        .sm\\:pt-8 { @media (min-width: 1px) { padding-top: 8px; } }
+        .hover\\:underline { &:hover { @media (hover: hover) { text-decoration-line: underline; } } }
+      </style>
+      <style>.card { border-top-width: 3px; }
+      /*# sourceURL=webpack:///src/card.css */</style>
+      </head><body><span id="shallow" style="position:fixed;right:40px;bottom:40px">Shallow</span>${deep('<button id="card" class="card text-green p-4 mt-imp sm:pt-8 hover:underline">Card</button>', 22)}
+      <script>window.swap = () => { const old = document.getElementById('card'); const copy = old.cloneNode(true); copy.classList.add('swapped'); old.replaceWith(copy); };</script>
+      </body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let context;
+  t.after(async () => { await context?.close(); await new Promise((resolve) => server.close(resolve)); await rm(folder, { recursive: true, force: true }); });
+  context = await chromium.launchPersistentContext(path.join(folder, "profile"), {
+    channel: "chromium", headless: true, viewport: { width: 1100, height: 850 },
+    args: ["--enable-unsafe-extension-debugging", `--disable-extensions-except=${dist}`, `--load-extension=${dist}`],
+  });
+  const errors = [];
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const page = await context.newPage(); page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}/`); await page.bringToFront();
+  await worker.evaluate(async () => { while (!chrome.action.onClicked.hasListeners()) await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const cdp = await context.browser().newBrowserCDPSession();
+  const { targetInfos } = await cdp.send("Target.getTargets", { filter: [{ type: "tab" }] });
+  // The toolbar action opens the real side panel, which drives reconnection.
+  await cdp.send("Extensions.triggerAction", { id: extensionId, targetId: targetInfos.find((target) => target.url === page.url()).targetId });
+  await page.locator("[data-layr-overlay]").waitFor({ state: "attached" });
+  const tabId = await worker.evaluate(async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0].id);
+  const get = () => worker.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: "LAYR_GET_STATE" }, { frameId: 0 }), tabId);
+  const waitFor = async (predicate, label, attempts = 100) => {
+    let last;
+    for (let i = 0; i < attempts; i++) {
+      // The content script is briefly absent while a reload reconnects.
+      try { last = await get(); if (predicate(last)) return last; } catch { /* Not injected yet. */ }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.fail(`Timed out waiting for ${label}; last: ${JSON.stringify(last && { enabled: last.enabled, status: last.selectionStatus, classes: last.inspection?.classes })}`);
+  };
+
+  await page.locator("#card").click({ force: true });
+  let state = await waitFor((state) => state.inspection?.id === "card", "card selection");
+  const declarations = state.inspection.rules.flatMap((rule) => rule.declarations);
+  const status = (property, value) => declarations.find((item) => item.property === property && item.value === value)?.status;
+  assert.equal(status("color", "red"), "overridden", "layered base loses to layered utilities");
+  assert.equal(status("color", "green"), "overridden", "layered utilities lose to unlayered styles regardless of specificity");
+  assert.equal(status("color", "blue"), "active");
+  assert.equal(status("padding-top", "16px"), "overridden");
+  assert.equal(status("padding-top", "8px"), "active", "declarations nested in @media inside an escaped utility are resolved");
+  assert.equal(status("margin-top", "1px"), "active", "!important reverses layer order: layered important wins");
+  assert.equal(status("margin-top", "2px"), "overridden");
+  assert.ok(state.inspection.rules.some((rule) => rule.selector === ".sm\\:pt-8" && rule.context.includes("@media (min-width: 1px)")));
+  assert.ok(state.inspection.stateRules.some((rule) => rule.selector === ".hover\\:underline:hover" && rule.states.includes(":hover")),
+    "nested &:hover on an escaped class is listed as a state rule");
+  const origin = (property) => state.inspection.rules.find((rule) => rule.selector === ".card" && rule.declarations.some((item) => item.property === property))?.origin;
+  assert.equal(origin("color"), "D:/app/src/styles/tailwind.css", "Vite dev style tags report their source file");
+  assert.equal(origin("border-top-width"), "webpack:///src/card.css", "sourceURL comments report their source file");
+
+  // Variables need the full ancestor chain, so check them on a shallow element.
+  await page.locator("#shallow").click({ force: true });
+  state = await waitFor((state) => state.inspection?.id === "shallow", "shallow selection");
+  const brand = state.inspection.variables.find((variable) => variable.name === "--brand");
+  assert.equal(brand.definitions.find((definition) => definition.status === "nearest")?.value, "blue", "unlayered :root beats the layered theme");
+  assert.equal(brand.definitions.find((definition) => definition.value === "red")?.status, "overridden");
+
+  await page.locator("#card").click({ force: true });
+  await waitFor((state) => state.inspection?.id === "card", "card reselection");
+  await page.evaluate(() => window.swap());
+  state = await waitFor((state) => state.inspection?.classes.includes("swapped"), "HMR-style replacement");
+  assert.equal(state.selectionStatus, "live", "a replaced element is re-selected by its selector");
+
+  await page.evaluate(() => document.getElementById("card").remove());
+  await page.waitForTimeout(2300);
+  state = await get();
+  assert.equal(state.selectionStatus, "detached", "without a replacement the selection detaches");
+  assert.ok(state.inspection.classes.includes("swapped"), "the detached snapshot is kept");
+
+  await page.reload();
+  state = await waitFor((state) => state.enabled && state.selectionStatus === "live" && state.inspection?.id === "card", "reconnect after reload");
+  assert.ok(!state.inspection.classes.includes("swapped"), "the saved element is re-captured from the reloaded page");
+  assert.equal(await page.locator("[data-layr-overlay]").count(), 1);
+
+  // An explicit OFF is remembered: the next reload does not reconnect.
+  await worker.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: "LAYR_ENABLE", enabled: false }, { frameId: 0 }), tabId);
+  await page.reload();
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator("[data-layr-overlay]").count(), 0, "inspection stays OFF after reload");
+  assert.deepEqual(errors, []);
+});
+
 test("production manifest uses only the required permissions and local assets", async () => {
   const manifest = JSON.parse(
     await readFile(path.join(dist, "manifest.json"), "utf8"),
@@ -515,7 +621,8 @@ test("production manifest uses only the required permissions and local assets", 
     ["activeTab", "scripting", "sidePanel", "storage"].sort(),
   );
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.host_permissions, undefined);
+  // Local dev servers only: lets the panel reconnect after a reload without a toolbar click.
+  assert.deepEqual(manifest.host_permissions, ["http://localhost/*", "https://localhost/*", "http://*.localhost/*", "http://127.0.0.1/*", "https://127.0.0.1/*"]);
   assert.equal(manifest.content_scripts, undefined);
   for (const file of [
     manifest.background.service_worker,
@@ -781,7 +888,9 @@ test(
     assert.ok(
       state.inspection.notes.some((note) => note.includes("@container")),
     );
-    assert.ok(state.inspection.notes.some((note) => note.includes("Nested")));
+    assert.ok(!state.inspection.notes.some((note) => note.includes("Nested")), "nested CSS is resolved, not omitted");
+    assert.ok(state.inspection.stateRules.some((rule) => rule.selector === ".target:hover" && rule.declarations.some((item) => item.property === "text-decoration-line")),
+      "nested &:hover rules are listed as state rules with their resolved selector");
     await page.locator("#link").click({ force: true });
     await waitFor((state) => state.inspection?.id === "link");
     assert.ok(!page.url().includes("/navigated"));

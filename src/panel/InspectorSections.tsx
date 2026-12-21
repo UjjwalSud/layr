@@ -53,7 +53,11 @@ function SourceLink({ origin, onCopy }: { origin: string; onCopy: CopyHandler })
   const url = resourceURL(origin);
   let label = origin || "Source unavailable";
   if (url) { try { const parsed = new URL(url); label = parsed.pathname.split("/").pop() || parsed.hostname; } catch { /* Keep origin. */ } }
-  return <div className="origin">{url ? <><a href={url} target="_blank" rel="noreferrer" title={origin}>{label}</a><CopyButton text={origin} label="Copy stylesheet URL" onCopy={onCopy} /></> : <span title={origin}>{label}</span>}</div>;
+  // Dev-server ids and source maps name files ("D:/app/src/ui/button.css"): show folder/file.
+  const path = !url && /^(?:[a-z]:)?[\w.~@-]*[\\/][^<>\s]*\.\w+(?:\?\S*)?(?: \(\+\d+ more\))?$/i.test(origin);
+  if (path) label = origin.replace(/\?\S*/, "").split(/[\\/]/).slice(-2).join("/");
+  return <div className="origin">{url ? <><a href={url} target="_blank" rel="noreferrer" title={origin}>{label}</a><CopyButton text={origin} label="Copy stylesheet URL" onCopy={onCopy} /></> :
+    path ? <><span title={origin}>{label}</span><CopyButton text={origin.replace(/ \(\+\d+ more\)$/, "")} label="Copy source file path" onCopy={onCopy} /></> : <span title={origin}>{label}</span>}</div>;
 }
 
 function VariableDetails({ variable, onCopy }: { variable: CSSVariable; onCopy: CopyHandler }) {

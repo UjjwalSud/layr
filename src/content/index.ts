@@ -1,8 +1,13 @@
-import { capture } from "./capture";
+import { capture, uniqueSelector } from "./capture";
 import { hoverDescription, redactText } from "./privacy";
 import { storedSnapshot } from "../shared/snapshots";
 import { TemporaryCapture, visible } from "./temporary";
 import type { ContentCommand, InspectorState } from "../shared/types";
+
+// How long to look for a replacement after the selection leaves the DOM (HMR
+// swap), and for the saved selection after a reload reconnects the inspector.
+const REACQUIRE_MS = 2000;
+const RESTORE_MS = 5000;
 
 // Injection is idempotent, including concurrent toolbar / panel activation.
 const global = window as typeof window & { __layrInstalled?: boolean };
@@ -36,12 +41,18 @@ if (!global.__layrInstalled) {
   let buttonBounds: { left: number; top: number; width: number } | null = null;
   let temporaryStatuses = "";
   const panelSessions = new Set<chrome.runtime.Port>();
+  // Dev servers (HMR, full reloads) replace DOM nodes. Remember how to find the
+  // selection again, and briefly look for an equivalent element when it goes.
+  type Locator = { selector: string; tag: string; root: WeakRef<Document | ShadowRoot> };
+  let locator: Locator | null = null;
+  let reacquire: (Locator & { until: number }) | null = null;
 
   const temporary = new TemporaryCapture(ownElement, () => { schedule(); });
   const state = (): InspectorState => ({ enabled, frozen: temporary.frozen, temporaryTargets: temporary.targets(), inspection, selectionStatus });
+  let unloading = false;
   const publish = (snapshotChanged = false) => {
     void chrome.runtime
-      .sendMessage({ type: "LAYR_STATE", state: state(), snapshotChanged })
+      .sendMessage({ type: "LAYR_STATE", state: state(), snapshotChanged, ...(unloading ? { unloading } : {}) })
       .catch(() => {});
   };
   const stop = (event: Event) => {
@@ -122,7 +133,13 @@ if (!global.__layrInstalled) {
     if (!enabled) return;
     updateFrameShields();
     const target = selected?.deref();
-    if (selected && !target?.isConnected) detachSelection();
+    if (selected && !target?.isConnected) {
+      if (selectionStatus === "live" && locator && !temporary.frozen) {
+        reacquire = { ...locator, until: Date.now() + REACQUIRE_MS };
+        if (tryReacquire()) return;
+      }
+      detachSelection();
+    } else if (reacquire && !selected && tryReacquire()) return;
     positionBox(selectionBox, target ?? null);
     if (temporary.frozen) {
       if (selected && target && !visible(target)) detachSelection();
@@ -203,6 +220,22 @@ if (!global.__layrInstalled) {
   const schedule = () => {
     if (!frame) frame = requestAnimationFrame(draw);
   };
+  // Select the single element matching the remembered selector and tag. Runs
+  // from draw(), which DOM mutations schedule, until the deadline passes.
+  function tryReacquire(): boolean {
+    if (!reacquire || !enabled || temporary.frozen) return false;
+    const root = reacquire.root.deref();
+    if (Date.now() > reacquire.until || !root || (root instanceof ShadowRoot && !root.host.isConnected)) {
+      reacquire = null;
+      return false;
+    }
+    let found: Element[];
+    try { found = Array.from(root.querySelectorAll(reacquire.selector)); } catch { reacquire = null; return false; }
+    const candidate = found.length === 1 && found[0].localName === reacquire.tag && !ownElement(found[0]) ? found[0] : null;
+    if (!candidate) return false;
+    select(candidate);
+    return true;
+  }
   function detachSelection() {
     selected = null;
     navigation.clear();
@@ -212,6 +245,8 @@ if (!global.__layrInstalled) {
   }
   function clear() {
     selected = null;
+    locator = null;
+    reacquire = null;
     inspection = null;
     selectionStatus = null;
     navigation.clear();
@@ -230,6 +265,8 @@ if (!global.__layrInstalled) {
       return { key, label: redactText(`${target.localName}${target.id ? `#${target.id}` : ""}${Array.from(target.classList).slice(0, 2).map((name) => `.${name}`).join("")}`).slice(0, 160) };
     });
     selected = new WeakRef(element);
+    locator = { selector: uniqueSelector(element), tag: element.localName, root: new WeakRef(element.getRootNode() as Document | ShadowRoot) };
+    reacquire = null;
     navigation.clear();
     for (const [key, target] of links) navigation.set(key, target);
     inspection = snapshot;
@@ -271,6 +308,9 @@ if (!global.__layrInstalled) {
     const element = entry.ref.deref();
     selected = temporary.isLive(key) && element ? new WeakRef(element) : null;
     selectionStatus = selected ? "live" : "captured";
+    // Temporary targets (tooltips, portals) are not re-found after removal.
+    locator = null;
+    reacquire = null;
     navigation.clear();
     observer?.disconnect();
     if (selected && element) observer?.observe(element);
@@ -297,6 +337,8 @@ if (!global.__layrInstalled) {
       host?.remove();
       host = null;
       selected = null;
+      locator = null;
+      reacquire = null;
       hovered = null;
       selectionStatus = inspection ? "saved" : null;
       navigation.clear();
@@ -451,7 +493,9 @@ if (!global.__layrInstalled) {
       { signal: controller.signal },
     );
     // Tear down even on BFCache navigation; restored pages start disabled.
-    window.addEventListener("pagehide", () => setEnabled(false), {
+    // Marked as unloading so panels reconnect after a reload instead of
+    // treating it as the user switching inspection OFF.
+    window.addEventListener("pagehide", () => { unloading = true; setEnabled(false); unloading = false; }, {
       signal: controller.signal,
     });
     publish();
@@ -482,6 +526,12 @@ if (!global.__layrInstalled) {
             break;
           case "LAYR_ENABLE":
             setEnabled(message.enabled);
+            // After an automatic reconnect (page reload), re-select the saved
+            // element once the page renders it, if it can be found unambiguously.
+            if (message.enabled && message.restore && enabled && !selected && inspection?.scope === "Document") {
+              reacquire = { selector: inspection.selector, tag: inspection.tag, root: new WeakRef(document), until: Date.now() + RESTORE_MS };
+              schedule();
+            }
             respond(state());
             break;
           case "LAYR_CLEAR":

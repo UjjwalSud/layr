@@ -4,6 +4,8 @@ import { classifyDeclarations } from "./cascade";
 import { captureAssets, capturePseudos } from "./media";
 import { annotateVariableValues, captureVariables } from "./variables";
 import { variableReferences } from "../shared/variables";
+import { maskEscapes, resolveNested, splitSelectorList, UNLAYERED, type LayerRank } from "./selectors";
+import { stylesheetOrigin } from "./origins";
 
 export function declarations(style: CSSStyleDeclaration): Declaration[] {
   // CSSOM enumerates empty longhands for pending var() shorthands. Recover the
@@ -57,85 +59,139 @@ export function parentOf(element: Element): Element | null {
 const inheritedProperty = (name: string) => name.startsWith("--") ||
   /^(color$|font($|-)|line-height$|letter-spacing$|word-spacing$|text-align$|text-indent$|text-transform$|white-space$|visibility$|cursor$|direction$|writing-mode$|list-style($|-)|border-collapse$|border-spacing$|orphans$|widows$|quotes$)/.test(name);
 
+const STATES = /:(?:hover|focus-visible|focus-within|focus|active|disabled|checked|selected)(?![\w-])/g;
+
 function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleDeclaration, ancestorsComplete: boolean) {
   const rules: SourceRule[] = [];
   const stateRules: SourceRule[] = [];
   const inactiveRules: SourceRule[] = [];
   const inaccessible = new Set<string>();
   const notes = new Set<string>();
+  // Notes are informational; only these conditions make the source incomplete.
+  let incomplete = false;
+  const registered = new Set<string>();
   const targets = [element, ...ancestors];
   const matched = new Map(targets.map((target) => [target, [] as SourceRule[]]));
   const visited = new Set<CSSStyleSheet>();
   let examined = 0;
   let currentRoot: Document | ShadowRoot;
+  // Cascade layers are ordered per tree scope by first declaration, nested
+  // layers within their parent. Keys are `${scope}|a.b`.
+  let scope = 0, anonymous = 0;
+  const layerIndex = new Map<string, number>();
+  const layerChildren = new Map<string, number>();
+  const ruleLayers = new WeakMap<SourceRule, { scope: number; path: string[] }>();
+  function declareLayer(parent: string[], name: string): string[] {
+    const path = [...parent];
+    for (const segment of name.trim() ? name.split(".").map((part) => part.trim()) : [`\u0000${anonymous++}`]) {
+      const parentKey = `${scope}|${path.join(".")}`;
+      path.push(segment);
+      const key = `${scope}|${path.join(".")}`;
+      if (layerIndex.has(key)) continue;
+      const index = layerChildren.get(parentKey) ?? 0;
+      layerChildren.set(parentKey, index + 1);
+      layerIndex.set(key, index);
+    }
+    return path;
+  }
+  const layerOf = (rule: SourceRule): LayerRank => {
+    const layer = ruleLayers.get(rule);
+    if (!layer?.path.length) return UNLAYERED;
+    return [...layer.path.map((_, index) => layerIndex.get(`${layer.scope}|${layer.path.slice(0, index + 1).join(".")}`) ?? 0), Infinity];
+  };
   function walk(
     list: CSSRuleList,
     origin: string,
     context: string[],
     parentSelector?: string,
     applicable = true,
+    layer: string[] = [],
   ) {
     for (const rule of Array.from(list)) {
       if (++examined > 50000) {
         notes.add(
           "CSS scan stopped at 50,000 rules to keep this page responsive.",
         );
+        incomplete = true;
         return;
       }
-      if (rule.constructor.name === "CSSPropertyRule") notes.add("@property registration may change CSS variable inheritance.");
+      const kind = rule.constructor.name;
+      if (kind === "CSSPropertyRule") {
+        const property = rule as unknown as { name: string; inherits: boolean };
+        if (!property.inherits) registered.add(property.name);
+        notes.add("@property registration may change CSS variable inheritance.");
+        continue;
+      }
+      if (kind === "CSSLayerStatementRule") {
+        for (const name of (rule as unknown as { nameList: string[] }).nameList) declareLayer(layer, name);
+        continue;
+      }
       if (rule instanceof CSSImportRule) {
+        const layerName = (rule as CSSImportRule & { layerName?: string | null }).layerName;
         if (rule.styleSheet)
-          sheet(rule.styleSheet, [...context, `@import ${rule.href}${rule.media.length ? ` ${rule.media.mediaText}` : ""}${rule.supportsText ? ` supports(${rule.supportsText})` : ""}`], applicable &&
-            (!rule.media.length || matchMedia(rule.media.mediaText).matches) && (!rule.supportsText || CSS.supports(rule.supportsText)));
+          sheet(rule.styleSheet, [...context, `@import ${rule.href}${layerName != null ? ` layer${layerName ? `(${layerName})` : ""}` : ""}${rule.media.length ? ` ${rule.media.mediaText}` : ""}${rule.supportsText ? ` supports(${rule.supportsText})` : ""}`], applicable &&
+            (!rule.media.length || matchMedia(rule.media.mediaText).matches) && (!rule.supportsText || CSS.supports(rule.supportsText)),
+            layerName != null ? declareLayer(layer, layerName) : layer);
         continue;
       }
       const active = applicable && (!(rule instanceof CSSMediaRule) || matchMedia(rule.conditionText).matches) &&
         (!(rule instanceof CSSSupportsRule) || CSS.supports(rule.conditionText));
-      if (rule instanceof CSSStyleRule) {
-        // Nesting resolution needs a selector parser; don't invent selector matches.
-        if (parentSelector) {
-          notes.add(
-            "Nested CSS selectors are omitted; their final values remain in Computed.",
-          );
+      // Declarations directly inside a nested group rule (`.a { @media … { color: red } }`).
+      const nestedDeclarations = kind === "CSSNestedDeclarations";
+      if (rule instanceof CSSStyleRule || nestedDeclarations) {
+        if (nestedDeclarations && !parentSelector) continue;
+        let selectorText: string;
+        try {
+          selectorText = nestedDeclarations ? parentSelector! :
+            parentSelector ? resolveNested((rule as CSSStyleRule).selectorText, parentSelector) : (rule as CSSStyleRule).selectorText;
+        } catch {
+          notes.add("Some selectors could not be evaluated by the browser.");
+          incomplete = true;
           continue;
         }
+        const style = (rule as CSSStyleRule).style;
+        const record = (entry: SourceRule) => { ruleLayers.set(entry, { scope, path: layer }); return entry; };
         try {
           // Only generalize simple, non-functional state selectors. Rewriting
-          // :not(), :is(), attribute strings, nesting or escapes would invent matches.
-          for (const selector of rule.selectorText.split(",")) {
-            const states = selector.match(/:(?:hover|focus-visible|focus-within|focus|active|disabled|checked|selected)\b/g) || [];
-            const pseudo = selector.match(/::?(before|after)\s*$/)?.[1];
-            if ((!states.length && !pseudo) || /[()\[\]\\]/.test(selector)) continue;
-            const structural = selector.replace(/::?(before|after)\s*$/, "").replace(/:(?:hover|focus-visible|focus-within|focus|active|disabled|checked|selected)\b/g, ":is(*)").trim() || "*";
+          // :not(), :is() or attribute strings would invent matches. Escapes are
+          // masked so `.hover\:underline` is not read as a :hover selector.
+          for (const selector of splitSelectorList(selectorText)) {
+            const { masked, unmask } = maskEscapes(selector);
+            const states = masked.match(STATES) || [];
+            const pseudo = masked.match(/::?(before|after)\s*$/)?.[1];
+            if ((!states.length && !pseudo) || /[()[\]]/.test(masked)) continue;
+            const base = masked.replace(/::?(before|after)\s*$/, "");
+            const structural = unmask(base.replace(STATES, ":is(*)").trim()) || "*";
             if (element.getRootNode() !== currentRoot || !element.matches(structural)) continue;
-            const current = selector.replace(/::?(before|after)\s*$/, "").trim() || "*";
+            const current = unmask(base.trim()) || "*";
             let stateActive = false;
             try { stateActive = element.matches(current); } catch { /* :selected is not a standard CSS pseudo-class. */ }
-            stateRules.push({ selector: selector.trim(), origin, context, declarations: declarations(rule.style),
+            stateRules.push({ selector: selector.trim(), origin, context, declarations: declarations(style),
               active: active && stateActive, states: [...new Set(states)], ...(pseudo ? { pseudo: `::${pseudo}` } : {}) });
           }
           for (const target of targets) {
-            if (target.getRootNode() !== currentRoot || !target.matches(rule.selectorText)) continue;
-            const items = declarations(rule.style).filter((item) => target === element || inheritedProperty(item.property));
-            if (items.length && (active || target === element)) (active ? matched.get(target)! : inactiveRules).push({
-              selector: rule.selectorText,
+            if (target.getRootNode() !== currentRoot || !target.matches(selectorText)) continue;
+            const items = declarations(style).filter((item) => target === element || inheritedProperty(item.property));
+            if (items.length && (active || target === element)) (active ? matched.get(target)! : inactiveRules).push(record({
+              selector: selectorText,
               origin,
               context,
               declarations: items,
               ...(!active ? { active: false } : {}),
-            });
+            }));
           }
         } catch {
           notes.add("Some selectors could not be evaluated by the browser.");
+          incomplete = true;
         }
-        if (rule.cssRules?.length)
-          walk(rule.cssRules, origin, context, rule.selectorText, active);
+        if (rule instanceof CSSStyleRule && rule.cssRules?.length)
+          walk(rule.cssRules, origin, context, selectorText, active, layer);
       } else if ("cssRules" in rule) {
         const heading = rule.cssText.slice(0, rule.cssText.indexOf("{")).trim();
         if (
           rule instanceof CSSMediaRule ||
           rule instanceof CSSSupportsRule ||
-          rule.constructor.name === "CSSLayerBlockRule"
+          kind === "CSSLayerBlockRule"
         ) {
           walk(
             (rule as CSSGroupingRule).cssRules,
@@ -143,31 +199,33 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
             [...context, heading],
             parentSelector,
             active,
+            kind === "CSSLayerBlockRule" ? declareLayer(layer, (rule as unknown as { name: string }).name) : layer,
           );
-        } else if (!rule.constructor.name.includes("Keyframes")) {
+        } else if (!kind.includes("Keyframes")) {
           notes.add(
             `${heading || "Conditional rule"} is omitted because its element-specific condition cannot be reliably evaluated.`,
           );
+          // @page and @starting-style never change an element's settled cascade.
+          if (!/^@(page|starting-style|font-feature-values)\b/.test(heading)) incomplete = true;
         }
       }
     }
   }
-  function sheet(stylesheet: CSSStyleSheet, context: string[] = [], applicable = true) {
+  function sheet(stylesheet: CSSStyleSheet, context: string[] = [], applicable = true, layer: string[] = []) {
     if (visited.has(stylesheet)) return;
     visited.add(stylesheet);
-    const origin =
-      stylesheet.href ||
-      (stylesheet.ownerNode ? "Inline <style>" : "Constructed stylesheet");
+    const origin = stylesheetOrigin(stylesheet);
     try {
       const conditions = stylesheet.media.length ? [...context, `@media ${stylesheet.media.mediaText}`] : context;
       walk(stylesheet.cssRules, origin, stylesheet.disabled ? [...conditions, "Stylesheet disabled"] : conditions, undefined,
-        applicable && !stylesheet.disabled && (!stylesheet.media.length || matchMedia(stylesheet.media.mediaText).matches));
+        applicable && !stylesheet.disabled && (!stylesheet.media.length || matchMedia(stylesheet.media.mediaText).matches), layer);
     } catch {
       inaccessible.add(origin);
     }
   }
   for (const root of new Set(targets.map((target) => target.getRootNode() as Document | ShadowRoot))) {
     currentRoot = root;
+    scope++;
     visited.clear();
     [...root.styleSheets, ...root.adoptedStyleSheets].forEach((stylesheet) => sheet(stylesheet));
   }
@@ -181,10 +239,11 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
     notes.add(
       "Frame contents are isolated. This inspection describes the frame element only.",
     );
+  const complete = !inaccessible.size && !incomplete;
   const variables = captureVariables(computed, targets.map((target) => ({ element: target, label: uniqueSelector(target),
     inline: "style" in target ? declarations((target as HTMLElement | SVGElement).style) : [], rules: matched.get(target)!,
-  })), !inaccessible.size && !notes.size && ancestorsComplete && !(element.getRootNode() instanceof ShadowRoot));
-  return { rules, stateRules, inactiveRules, inherited, variables, inaccessible: [...inaccessible], notes: [...notes] };
+  })), complete && ancestorsComplete && !(element.getRootNode() instanceof ShadowRoot), layerOf, registered);
+  return { rules, stateRules, inactiveRules, inherited, variables, inaccessible: [...inaccessible], notes: [...notes], complete, layerOf };
 }
 
 function capturedTree(element: Element, safe: Element, link: (element: Element) => ElementLink): ElementTree {
@@ -216,11 +275,12 @@ export function capture(element: Element, link: (element: Element) => ElementLin
   const root = element.getRootNode();
   const ancestors: Element[] = [];
   for (let parent = parentOf(element); parent; parent = parentOf(parent)) ancestors.push(parent);
-  const source = sourceRules(element, ancestors.slice(0, 20), computed, ancestors.length <= 20);
+  const { complete, layerOf, ...source } = sourceRules(element, ancestors.slice(0, 20), computed, ancestors.length <= 20);
   if (subtreeTruncated) source.notes.push("HTML capture is limited to 2,000 nodes and 80 levels to avoid cloning large page subtrees.");
   if (ancestors.length > 20) source.notes.push("Inherited source rules are limited to the nearest 20 ancestors.");
   const inline = "style" in element ? declarations((element as HTMLElement | SVGElement).style) : [];
-  classifyDeclarations(element, inline, source.rules, !source.inaccessible.length && !source.notes.length && !(root instanceof ShadowRoot));
+  // Truncated HTML or a deep ancestor chain don't affect the element's own cascade.
+  classifyDeclarations(element, inline, source.rules, complete && !(root instanceof ShadowRoot), layerOf);
   for (const items of [inline, ...source.rules.map((rule) => rule.declarations), ...source.inactiveRules.map((rule) => rule.declarations),
     ...source.inherited.flatMap((ancestor) => [ancestor.inline, ...ancestor.rules.map((rule) => rule.declarations)])]) annotateVariableValues(items, computed);
   source.notes.push("Variable values and declaration annotations are browser-computed values on the selected element at capture time, not hypothetical evaluations of overridden rules. Dependency values are captured on the declaring element. Empty values may mean empty, missing or invalid variables (including cycles). Source winners stay candidates when the cascade is incomplete or unsupported; source line numbers are unavailable. Reference scanning is bounded to 64 references and 20,000 characters per declaration.");

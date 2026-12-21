@@ -9,7 +9,9 @@ export const command = async (
   return result;
 };
 
-export async function enableTab(tabId: number): Promise<InspectorState> {
+// `restore` re-selects the saved element once the page renders it; used when
+// the panel reconnects automatically after a reload.
+export async function enableTab(tabId: number, restore = false): Promise<InspectorState> {
   try {
     await command(tabId, { type: "LAYR_GET_STATE" });
   } catch {
@@ -18,7 +20,7 @@ export async function enableTab(tabId: number): Promise<InspectorState> {
       files: ["content.js"],
     });
   }
-  return command(tabId, { type: "LAYR_ENABLE", enabled: true });
+  return command(tabId, { type: "LAYR_ENABLE", enabled: true, ...(restore ? { restore } : {}) });
 }
 
 export function pageError(url?: string): string {
