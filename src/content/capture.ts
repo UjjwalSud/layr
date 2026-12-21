@@ -1,4 +1,4 @@
-import type { Declaration, ElementLink, ElementTree, Inspection, SourceRule } from "../shared/types";
+import type { Declaration, Inspection, SourceRule } from "../shared/types";
 import { isSensitiveName, redactInspection, sanitizedElement, sensitiveValues } from "./privacy";
 import { classifyDeclarations } from "./cascade";
 import { captureAssets, capturePseudos } from "./media";
@@ -66,8 +66,7 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
   const stateRules: SourceRule[] = [];
   const inactiveRules: SourceRule[] = [];
   const inaccessible = new Set<string>();
-  const notes = new Set<string>();
-  // Notes are informational; only these conditions make the source incomplete.
+  // Conditions that leave the cascade unresolvable.
   let incomplete = false;
   const registered = new Set<string>();
   const targets = [element, ...ancestors];
@@ -109,9 +108,6 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
   ) {
     for (const rule of Array.from(list)) {
       if (++examined > 50000) {
-        notes.add(
-          "CSS scan stopped at 50,000 rules to keep this page responsive.",
-        );
         incomplete = true;
         return;
       }
@@ -119,7 +115,6 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
       if (kind === "CSSPropertyRule") {
         const property = rule as unknown as { name: string; inherits: boolean };
         if (!property.inherits) registered.add(property.name);
-        notes.add("@property registration may change CSS variable inheritance.");
         continue;
       }
       if (kind === "CSSLayerStatementRule") {
@@ -145,7 +140,6 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
           selectorText = nestedDeclarations ? parentSelector! :
             parentSelector ? resolveNested((rule as CSSStyleRule).selectorText, parentSelector) : (rule as CSSStyleRule).selectorText;
         } catch {
-          notes.add("Some selectors could not be evaluated by the browser.");
           incomplete = true;
           continue;
         }
@@ -181,7 +175,6 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
             }));
           }
         } catch {
-          notes.add("Some selectors could not be evaluated by the browser.");
           incomplete = true;
         }
         if (rule instanceof CSSStyleRule && rule.cssRules?.length)
@@ -202,10 +195,8 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
             kind === "CSSLayerBlockRule" ? declareLayer(layer, (rule as unknown as { name: string }).name) : layer,
           );
         } else if (!kind.includes("Keyframes")) {
-          notes.add(
-            `${heading || "Conditional rule"} is omitted because its element-specific condition cannot be reliably evaluated.`,
-          );
-          // @page and @starting-style never change an element's settled cascade.
+          // @container/@scope depend on the element and are skipped; @page and
+          // @starting-style never change an element's settled cascade.
           if (!/^@(page|starting-style|font-feature-values)\b/.test(heading)) incomplete = true;
         }
       }
@@ -235,34 +226,30 @@ function sourceRules(element: Element, ancestors: Element[], computed: CSSStyleD
     inline: "style" in ancestor ? declarations((ancestor as HTMLElement).style).filter((item) => inheritedProperty(item.property)) : [],
     rules: matched.get(ancestor)!,
   })).filter((entry) => entry.inline.length || entry.rules.length);
-  if (element.closest("iframe, frame"))
-    notes.add(
-      "Frame contents are isolated. This inspection describes the frame element only.",
-    );
   const complete = !inaccessible.size && !incomplete;
   const variables = captureVariables(computed, targets.map((target) => ({ element: target, label: uniqueSelector(target),
     inline: "style" in target ? declarations((target as HTMLElement | SVGElement).style) : [], rules: matched.get(target)!,
   })), complete && ancestorsComplete && !(element.getRootNode() instanceof ShadowRoot), layerOf, registered);
-  return { rules, stateRules, inactiveRules, inherited, variables, inaccessible: [...inaccessible], notes: [...notes], complete, layerOf };
+  return { rules, stateRules, inactiveRules, inherited, variables, inaccessible: [...inaccessible], complete, layerOf };
 }
 
-function capturedTree(element: Element, safe: Element, link: (element: Element) => ElementLink): ElementTree {
-  let remaining = 120;
-  function visit(node: Element, sanitized: Element | null, depth: number): ElementTree {
-    remaining--;
-    const children: ElementTree[] = [];
-    const nodes = Array.from(node.children).map((child, index) => ({ child, index })).filter(({ child }) => !child.hasAttribute("data-layr-overlay"));
-    if (depth < 5) for (const { child, index } of nodes) {
-      if (remaining <= 0) break;
-      children.push(visit(child, sanitized?.children[index] ?? null, depth + 1));
-    }
-    return { ...link(node), text: sanitized ? Array.from(sanitized.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE)
-      .map((n) => n.textContent).join(" ").trim().slice(0, 160) : "", children, truncated: children.length < nodes.length };
+// Short element label for the DOM path: tag#id.class.class
+const label = (element: Element) => `${element.localName}${element.id ? `#${element.id}` : ""}${Array.from(element.classList).slice(0, 2).map((name) => `.${name}`).join("")}`.slice(0, 160);
+
+// The destination of a link element, resolved against the page URL. Redacted
+// with the rest of the inspection (query values, credentials).
+function linkOf(element: Element): { link?: string } {
+  if (element instanceof HTMLAnchorElement || element instanceof HTMLAreaElement)
+    return element.hasAttribute("href") ? { link: element.href } : {};
+  if (element instanceof SVGAElement) {
+    const href = element.href.baseVal;
+    if (!href) return {};
+    try { return { link: new URL(href, element.baseURI).href }; } catch { return { link: href }; }
   }
-  return visit(element, safe, 0);
+  return {};
 }
 
-export function capture(element: Element, link: (element: Element) => ElementLink): Inspection {
+export function capture(element: Element): Inspection {
   const computed = getComputedStyle(element);
   const rect = element.getBoundingClientRect();
   let subtreeTruncated = false;
@@ -276,21 +263,12 @@ export function capture(element: Element, link: (element: Element) => ElementLin
   const ancestors: Element[] = [];
   for (let parent = parentOf(element); parent; parent = parentOf(parent)) ancestors.push(parent);
   const { complete, layerOf, ...source } = sourceRules(element, ancestors.slice(0, 20), computed, ancestors.length <= 20);
-  if (subtreeTruncated) source.notes.push("HTML capture is limited to 2,000 nodes and 80 levels to avoid cloning large page subtrees.");
-  if (ancestors.length > 20) source.notes.push("Inherited source rules are limited to the nearest 20 ancestors.");
   const inline = "style" in element ? declarations((element as HTMLElement | SVGElement).style) : [];
   // Truncated HTML or a deep ancestor chain don't affect the element's own cascade.
   classifyDeclarations(element, inline, source.rules, complete && !(root instanceof ShadowRoot), layerOf);
   for (const items of [inline, ...source.rules.map((rule) => rule.declarations), ...source.inactiveRules.map((rule) => rule.declarations),
     ...source.inherited.flatMap((ancestor) => [ancestor.inline, ...ancestor.rules.map((rule) => rule.declarations)])]) annotateVariableValues(items, computed);
-  source.notes.push("Variable values and declaration annotations are browser-computed values on the selected element at capture time, not hypothetical evaluations of overridden rules. Dependency values are captured on the declaring element. Empty values may mean empty, missing or invalid variables (including cycles). Source winners stay candidates when the cascade is incomplete or unsupported; source line numbers are unavailable. Reference scanning is bounded to 64 references and 20,000 characters per declaration.");
-  source.notes.push("Applied/overridden labels describe accessible author declarations for simple selectors. Unknown covers incomplete sources, layers, advanced selectors, logical/physical property conflicts, partial shorthand overrides, animations and transitions. Browser/user styles and shadow boundary cascade are not resolved. Source line numbers are unavailable through CSSOM.");
-  source.notes.push("State candidates cover simple accessible selectors only. Functional, nested and escaped state selectors are not generalized. State labels describe capture time; no webpage state is forced. Normal/hover computed comparisons are unavailable without changing webpage state.");
-  source.notes.push("Inherited entries are ancestor declarations for common inherited properties and variables, not proof of inheritance; explicit inherit, @property and resets can change the result. Computed contains final values.");
-  const children = [...element.children, ...(element.shadowRoot?.children || [])].filter((child) => !child.hasAttribute("data-layr-overlay"));
-  if (children.length > 100) source.notes.push("Child navigation shows the first 100 elements. Select a child to continue exploring.");
   return redactInspection({
-    tree: capturedTree(element, safe, link),
     ...captureAssets(element, computed),
     pseudos: capturePseudos(element),
     states: Object.fromEntries([":hover", ":focus", ":focus-visible", ":focus-within", ":active", ":disabled", ":checked"].map((state) => [state, element.matches(state)]).concat(
@@ -302,6 +280,7 @@ export function capture(element: Element, link: (element: Element) => ElementLin
       state: element.getAttribute("data-state"),
     },
     tag: element.localName,
+    ...linkOf(element),
     text: (safe.textContent ?? "").trim().slice(0, 2000),
     id: element.id,
     classes: Array.from(element.classList),
@@ -324,8 +303,7 @@ export function capture(element: Element, link: (element: Element) => ElementLin
     ),
     inline,
     ...source,
-    breadcrumb: [...ancestors].reverse().concat(element).map(link),
-    children: children.slice(0, 100).map(link),
+    path: [...ancestors].reverse().concat(element).map(label).join(" > "),
     rect: { width: rect.width, height: rect.height, x: rect.x, y: rect.y },
     capturedAt: new Date().toISOString(),
   }, [...sensitiveValues(element), ...Array.from(computed).filter((name) => name.startsWith("--") && isSensitiveName(name))

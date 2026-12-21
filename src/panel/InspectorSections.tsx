@@ -1,43 +1,14 @@
 import { useState } from "react";
-import { ChevronRight, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { availableCSS, computedCSS, cssDeclarations, ruleCSS } from "../shared/format";
 import { resourceURL } from "../shared/resources";
-import type { CSSVariable, Declaration, ElementTree, Inspection, SourceRule } from "../shared/types";
+import type { CSSVariable, Declaration, Inspection, SourceRule } from "../shared/types";
 import { CodeBlock, ColorSwatch, CopyButton, Properties, Section, type CopyHandler } from "./components";
 
 type Props = { data: Inspection; onCopy: CopyHandler };
 const number = (value: number) => Number(value.toFixed(2)).toString();
-const path = (data: Inspection) => data.breadcrumb.map((item) => item.label).join(" > ");
-
-function TreeNode({ node, canNavigate, navigate, root = false }: { node: ElementTree; canNavigate: boolean; navigate: (key: number) => void; root?: boolean }) {
-  const [expanded, setExpanded] = useState(root);
-  const hasChildren = node.children.length > 0 || node.truncated;
-  return <div className="tree-node">
-    <div className={`tree-row ${root ? "selected" : ""}`}>
-      {hasChildren ? <button className="tree-expander" aria-label={`${expanded ? "Collapse" : "Expand"} ${node.label}`} aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}><ChevronRight size={12} className={expanded ? "rotated" : ""} /></button> : <span className="tree-spacer" />}
-      <button className="tree-select" disabled={root || !canNavigate} onClick={() => navigate(node.key)} title={canNavigate ? `Select ${node.label}` : "Captured hierarchy; select a live element to navigate"}><code>{node.label}</code></button>
-    </div>
-    {expanded && hasChildren && <div className="tree-children">
-      {node.text && <div className="tree-text">{node.text}</div>}
-      {node.children.map((child) => <TreeNode key={child.key} node={child} canNavigate={canNavigate} navigate={navigate} />)}
-      {node.truncated && <p className="hint">More children omitted. Select a live child to explore deeper.</p>}
-    </div>}
-    {!hasChildren && node.text && <div className="tree-text">{node.text}</div>}
-  </div>;
-}
-
-export function ElementDetails({ data, onCopy, canNavigate, navigate }: Props & { canNavigate: boolean; navigate: (key: number) => void }) {
+export function ElementDetails({ data, onCopy }: Props) {
   return <Section title="HTML / Element details" open={false}>
-    <Section title="DOM navigation" action={<CopyButton text={path(data)} label="Copy element path" onCopy={onCopy} />}>
-      <nav className="breadcrumbs" aria-label="DOM breadcrumb path">{data.breadcrumb.map((item, index) => <button key={item.key}
-        aria-label={item.label} disabled={!canNavigate || index === data.breadcrumb.length - 1} aria-current={index === data.breadcrumb.length - 1 ? "location" : undefined}
-        onClick={() => navigate(item.key)}>{item.label}</button>)}</nav>
-      <button className="text-button" disabled={!canNavigate || data.breadcrumb.length < 2} onClick={() => navigate(data.breadcrumb.at(-2)!.key)}>Select parent</button>
-      {data.tree && <div className="element-tree" aria-label="Captured element hierarchy"><TreeNode key={data.tree.key} node={data.tree} root canNavigate={canNavigate} navigate={navigate} /></div>}
-      <details className="children-navigation"><summary>Child elements ({data.children.length})</summary><div className="child-list">{data.children.map((item) => <button className="text-button" key={item.key} disabled={!canNavigate} onClick={() => navigate(item.key)}>{item.label}</button>)}</div></details>
-      {!canNavigate && <p className="hint">Captured hierarchy remains available. Navigation requires a live selection with Inspector ON.</p>}
-    </Section>
     <Properties entries={[["tag", data.tag], ["id", data.id || "(none)"], ["classes", data.classes.join(" ") || "(none)"], ["text", data.text || "(empty)"], ["scope", data.scope]]} onCopy={onCopy} />
     <Section title="Attributes" count={data.attributes.length} open={false} action={<CopyButton text={data.attributes.map(([name, value]) => `${name}=${JSON.stringify(value)}`).join("\n")} label="Copy attributes" onCopy={onCopy} />}>
       <Properties entries={data.attributes} onCopy={onCopy} />
@@ -153,10 +124,6 @@ export function CSSStyles({ data, onCopy }: Props) {
     </Section>
     {data.inaccessible.length > 0 && <Section title="Unreadable stylesheets" count={data.inaccessible.length} open={false}><p className="hint">Source unavailable — browser access restriction. Effects remain included in computed values.</p>{data.inaccessible.map((origin) => <SourceLink key={origin} origin={origin} onCopy={onCopy} />)}</Section>}
   </Section>;
-}
-
-export function SourceCoverage({ data }: { data: Inspection }) {
-  return <Section title="Source coverage" open={false}>{data.notes.map((note) => <p className="hint" key={note}>{note}</p>)}</Section>;
 }
 
 export function ElementStates({ data, onCopy }: Props) {

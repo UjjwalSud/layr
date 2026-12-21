@@ -26,7 +26,8 @@ The side panel shows the element and every CSS rule that touches it, in source o
 - See every CSS rule for it, which ones apply and which are overridden. This works with cascade layers, so Tailwind v4 works too.
 - See what a `var(--something)` actually resolves to, with a color swatch.
 - Look at hover/focus styles, `::before`/`::after`, images and icons.
-- Move up to the parent or down to children without going back to the page.
+- For links, see where they go, with a button to open or copy the URL.
+- For icons and SVGs, copy or download them straight from the top of the panel.
 - Search CSS properties, and copy any rule, the HTML, or everything at once.
 - Freeze a tooltip or dropdown with **Alt+Shift+F** so you can inspect it after the mouse leaves.
 

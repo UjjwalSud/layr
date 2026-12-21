@@ -26,15 +26,6 @@ export interface CSSVariable {
   computedValue: string | null;
   definitions: VariableDefinition[];
 }
-export interface ElementLink {
-  key: number;
-  label: string;
-}
-export interface ElementTree extends ElementLink {
-  text: string;
-  children: ElementTree[];
-  truncated: boolean;
-}
 export interface ImageDetails {
   kind: "img" | "background" | "svg-reference";
   url: string;
@@ -82,8 +73,6 @@ export interface SourceRule {
 }
 export interface Inspection {
   variables?: CSSVariable[];
-  navigationAvailable?: boolean;
-  tree?: ElementTree;
   images?: ImageDetails[];
   icons?: IconDetails[];
   stateRules?: SourceRule[];
@@ -92,6 +81,8 @@ export interface Inspection {
   pseudos?: PseudoDetails[];
   hoverState?: { hovered: boolean; focusWithin: boolean; expanded: string | null; state: string | null };
   tag: string;
+  /** Resolved href when the element is a link (<a>, <area>, SVG <a>). */
+  link?: string;
   text: string;
   id: string;
   classes: string[];
@@ -104,10 +95,9 @@ export interface Inspection {
   inline: Declaration[];
   rules: SourceRule[];
   inaccessible: string[];
-  notes: string[];
   inherited: InheritedStyles[];
-  breadcrumb: ElementLink[];
-  children: ElementLink[];
+  /** Ancestor path, e.g. "html > body > main > button#cta". */
+  path: string;
   rect: { width: number; height: number; x: number; y: number };
   capturedAt: string;
 }
@@ -133,8 +123,7 @@ export type ContentCommand =
   | { type: "LAYR_REFRESH" }
   | { type: "LAYR_FREEZE"; frozen: boolean }
   | { type: "LAYR_TOGGLE_FREEZE" }
-  | { type: "LAYR_SELECT_TEMPORARY"; key: number }
-  | { type: "LAYR_NAVIGATE"; key: number };
+  | { type: "LAYR_SELECT_TEMPORARY"; key: number };
 export interface StateEvent {
   type: "LAYR_STATE";
   state: InspectorState;

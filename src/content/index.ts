@@ -1,5 +1,5 @@
 import { capture, uniqueSelector } from "./capture";
-import { hoverDescription, redactText } from "./privacy";
+import { hoverDescription } from "./privacy";
 import { storedSnapshot } from "../shared/snapshots";
 import { TemporaryCapture, visible } from "./temporary";
 import type { ContentCommand, InspectorState } from "../shared/types";
@@ -28,8 +28,6 @@ if (!global.__layrInstalled) {
   let button: HTMLButtonElement;
   let label: HTMLSpanElement;
   let shields: HTMLDivElement;
-  const navigation = new Map<number, WeakRef<Element>>();
-  let nextKey = 0;
   let controller: AbortController | null = null;
   let observer: ResizeObserver | null = null;
   let mutations: MutationObserver | null = null;
@@ -238,7 +236,6 @@ if (!global.__layrInstalled) {
   }
   function detachSelection() {
     selected = null;
-    navigation.clear();
     observer?.disconnect();
     selectionStatus = inspection ? "detached" : null;
     publish();
@@ -249,26 +246,18 @@ if (!global.__layrInstalled) {
     reacquire = null;
     inspection = null;
     selectionStatus = null;
-    navigation.clear();
     observer?.disconnect();
     publish(true);
     if (enabled) schedule();
   }
   function select(element: Element) {
     if (!element.isConnected) return;
-    const links = new Map<number, WeakRef<Element>>();
     // Commit only after a complete, redacted capture succeeds. Hover drawing
     // and DOM observers never recapture or mutate this serializable snapshot.
-    const snapshot = capture(element, (target) => {
-      const key = ++nextKey;
-      links.set(key, new WeakRef(target));
-      return { key, label: redactText(`${target.localName}${target.id ? `#${target.id}` : ""}${Array.from(target.classList).slice(0, 2).map((name) => `.${name}`).join("")}`).slice(0, 160) };
-    });
+    const snapshot = capture(element);
     selected = new WeakRef(element);
     locator = { selector: uniqueSelector(element), tag: element.localName, root: new WeakRef(element.getRootNode() as Document | ShadowRoot) };
     reacquire = null;
-    navigation.clear();
-    for (const [key, target] of links) navigation.set(key, target);
     inspection = snapshot;
     selectionStatus = "live";
     observer?.disconnect();
@@ -311,7 +300,6 @@ if (!global.__layrInstalled) {
     // Temporary targets (tooltips, portals) are not re-found after removal.
     locator = null;
     reacquire = null;
-    navigation.clear();
     observer?.disconnect();
     if (selected && element) observer?.observe(element);
     publish(true);
@@ -341,7 +329,6 @@ if (!global.__layrInstalled) {
       reacquire = null;
       hovered = null;
       selectionStatus = inspection ? "saved" : null;
-      navigation.clear();
       point = null;
       buttonBounds = null;
       publish();
@@ -518,7 +505,7 @@ if (!global.__layrInstalled) {
 
   chrome.runtime.onMessage.addListener(
     (message: ContentCommand, _sender, respond) => {
-      if (!["LAYR_GET_STATE", "LAYR_ENABLE", "LAYR_CLEAR", "LAYR_REFRESH", "LAYR_NAVIGATE", "LAYR_FREEZE", "LAYR_TOGGLE_FREEZE", "LAYR_SELECT_TEMPORARY"].includes(message.type)) return;
+      if (!["LAYR_GET_STATE", "LAYR_ENABLE", "LAYR_CLEAR", "LAYR_REFRESH", "LAYR_FREEZE", "LAYR_TOGGLE_FREEZE", "LAYR_SELECT_TEMPORARY"].includes(message.type)) return;
       void ready.then(() => {
         switch (message.type) {
           case "LAYR_GET_STATE":
@@ -558,15 +545,6 @@ if (!global.__layrInstalled) {
             }
             respond(state());
             break;
-          case "LAYR_NAVIGATE": {
-            const target = navigation.get(message.key)?.deref();
-            if (enabled && target?.isConnected) {
-              target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-              select(target);
-            }
-            respond(state());
-            break;
-          }
         }
       }).catch((error) => respond({ error: String(error) }));
       return true;

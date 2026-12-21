@@ -74,6 +74,12 @@ p { margin: 0; }
 .selected-text { color: var(--muted); font-size: 11px; line-height: 1.65; margin: 6px 0; overflow-wrap: anywhere; max-height: 54px; overflow: auto; }
 .summary-selector { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 .summary-selector code { color: var(--blue); font-size: 10px; overflow-wrap: anywhere; flex: 1; min-width: 0; }
+.summary-link { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+.summary-link a, .summary-link code { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; font-size: 10px; color: var(--blue); }
+.summary-link a { text-decoration: none; }
+.summary-link a:hover span { text-decoration: underline; }
+.summary-link a svg { flex: none; }
+.summary-link span, .summary-link code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snapshot-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; margin-top: 7px; }
 .snapshot-status { font-size: 9px; color: var(--subtle); overflow-wrap: anywhere; }
 .text-button { display: inline-flex; align-items: center; gap: 5px; color: var(--blue); font-size: 10px; border: 0; border-radius: 3px; background: transparent; padding: 3px 0; text-align: left; overflow-wrap: anywhere; }
@@ -162,25 +168,6 @@ kbd { font-size: 8px; border: 1px solid var(--border); color: var(--subtle); bor
 .state-status { font-size: 9px; color: var(--subtle); margin-top: 12px; }
 .computed-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
 select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font-size: 10px; }
-.breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; margin-bottom: 7px; }
-.breadcrumbs button { color: var(--muted); font: 9px/1.6 var(--font-mono); background: transparent; border: 0; padding: 3px 5px 3px 0; overflow-wrap: anywhere; }
-.breadcrumbs button:not(:last-child)::after { content: " /"; color: var(--subtle); padding-left: 4px; }
-.breadcrumbs button[aria-current] { color: var(--blue); opacity: 1; }
-.children-navigation { margin-top: 7px; color: var(--muted); font-size: 10px; }
-.children-navigation > summary { cursor: pointer; padding: 5px 0; }
-.child-list { display: flex; flex-direction: column; gap: 3px; padding-left: 10px; }
-.element-tree { border-left: 1px solid var(--border); margin: 10px 0; }
-.tree-row { display: flex; align-items: flex-start; padding: 2px; min-width: 0; }
-.tree-row.selected { background: var(--blue-bg); }
-.tree-expander, .tree-select { border: 0; background: transparent; color: var(--blue); padding: 3px 0; text-align: left; }
-.tree-expander, .tree-spacer { width: 18px; flex: none; }
-.tree-expander { color: var(--subtle); }
-.tree-expander .rotated { transform: rotate(90deg); }
-.tree-select { min-width: 0; overflow-wrap: anywhere; font: 10px/1.6 var(--font-mono); }
-.tree-select:disabled { color: var(--muted); opacity: 1; }
-.tree-row.selected .tree-select { color: var(--blue); }
-.tree-children { padding-left: 10px; }
-.tree-text { font: 10px/1.6 var(--font-mono); color: var(--value); padding: 2px 6px 3px 18px; overflow-wrap: anywhere; }
 .box-model { font: 9px var(--font-mono); text-align: center; padding: 2px 0; }
 .box-margin, .box-border, .box-padding { position: relative; padding: 24px 25px; border: 1px dashed #665343; background: #322a2260; color: #c0a78f; border-radius: 2px; }
 .box-border { background: #b59c541a; border: 1px solid #86744666; color: #c1ac75; }
@@ -222,3 +209,4 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
 .toast { position: fixed; bottom: 100px; left: 12px; right: 12px; z-index: 10; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 10px 12px; border: 1px solid #617da7; border-radius: 5px; background: var(--surface); color: var(--text); font-size: 11px; box-shadow: 0 6px 20px #0003; }
 @media (max-width: 315px) { .declaration-label { font-size: 7px; } .property { gap: 5px; } .box-margin, .box-border, .box-padding { padding-left: 22px; padding-right: 22px; } footer { padding-inline: 10px; } }
 @media (prefers-reduced-motion: reduce) { .inspector-content { scroll-behavior: auto; } }
+.summary-icon-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }

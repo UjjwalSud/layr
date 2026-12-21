@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Braces, Check, Copy, Globe2, Layers2, LockKeyhole, Moon, MousePointer2, Pause, Play, RefreshCw, Sun, X } from "lucide-react";
+import { AlertCircle, Braces, Check, Copy, ExternalLink, Globe2, Layers2, LockKeyhole, Moon, MousePointer2, Pause, Play, RefreshCw, Sun, X } from "lucide-react";
 import { inspectionText } from "../shared/format";
 import { CopyButton, type CopyHandler } from "./components";
-import { ElementDetails, CSSStyles, ElementStates, Layout, SourceCoverage } from "./InspectorSections";
-import { MediaSections } from "./MediaSections";
+import { ElementDetails, CSSStyles, ElementStates, Layout } from "./InspectorSections";
+import { resourceURL } from "../shared/resources";
+import { MediaSections, SelectedIconActions, selectedIcon } from "./MediaSections";
 import { useInspector } from "./useInspector";
 import { useTheme } from "./useTheme";
 
@@ -89,6 +90,13 @@ export function App() {
           <div className="selected-name"><code>&lt;{inspection.tag}<span>{inspection.id ? `#${inspection.id}` : ""}{inspection.classes.map((name) => `.${name}`).join("")}</span>&gt;</code>
             <span className="dimension">{number(inspection.rect.width)} × {number(inspection.rect.height)}</span></div>
           {inspection.text && <p className="selected-text" title={inspection.text}>“{inspection.text.slice(0, 180)}{inspection.text.length > 180 ? "…" : ""}”</p>}
+          {inspection.link && <div className="summary-link">
+            {/* Only http(s)/file links open; redacted or script URLs are shown as text. */}
+            {resourceURL(inspection.link) ? <a href={inspection.link} target="_blank" rel="noreferrer" title={`Open ${inspection.link}`}>
+              <ExternalLink size={11} /><span>{inspection.link}</span></a> : <code title={inspection.link}>{inspection.link}</code>}
+            <CopyButton text={inspection.link} label="Copy link URL" onCopy={onCopy} />
+          </div>}
+          {(() => { const icon = selectedIcon(inspection); return icon && <SelectedIconActions icon={icon} onCopy={onCopy} notify={setNotice} />; })()}
           <div className="summary-selector"><code>{inspection.selector}</code><CopyButton text={inspection.selector} label="Copy CSS selector" onCopy={onCopy} /></div>
           <div className="snapshot-controls"><span className="snapshot-status" title={`Captured ${new Date(inspection.capturedAt).toLocaleString()}`}>
             <span>{liveSelection ? "Snapshot captured" : "Saved inspection"}</span> · {inspection.attributes.find(([name]) => name === "role")?.[1] || inspection.attributes.find(([name]) => name === "type")?.[1] || `${inspection.tag} element`}
@@ -96,12 +104,11 @@ export function App() {
           {selectionStatus === "detached" && <p className="hint" role="status">Element no longer on page — showing captured details</p>}
           {selectionStatus === "captured" && <p className="hint" role="status">Captured temporary element — read-only inspection preview</p>}
         </section>
-        <ElementDetails data={inspection} onCopy={onCopy} canNavigate={liveSelection && !busy && inspection.navigationAvailable !== false} navigate={(key) => void run({ type: "LAYR_NAVIGATE", key })} />
+        <ElementDetails data={inspection} onCopy={onCopy} />
         <CSSStyles data={inspection} onCopy={onCopy} />
         <ElementStates data={inspection} onCopy={onCopy} />
         <MediaSections data={inspection} onCopy={onCopy} notify={setNotice} />
         <Layout data={inspection} onCopy={onCopy} />
-        <SourceCoverage data={inspection} />
       </> : <div className="empty-state">
         <div className="empty-symbol"><MousePointer2 size={30} strokeWidth={1.3} /></div>
         <span className="eyebrow">ELEMENT INSPECTOR</span><h1>{enabled ? "Point. Pick. Understand." : "A closer look starts here."}</h1>

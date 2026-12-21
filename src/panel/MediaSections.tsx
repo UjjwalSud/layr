@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Download, ExternalLink, ImageOff } from "lucide-react";
-import type { ImageDetails, Inspection } from "../shared/types";
+import { Copy, Download, ExternalLink, ImageOff } from "lucide-react";
+import type { IconDetails, ImageDetails, Inspection } from "../shared/types";
 import { resourceURL } from "../shared/resources";
 import { CodeBlock, CopyButton, Properties, Section, type CopyHandler } from "./components";
 
@@ -20,27 +20,33 @@ function saveBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+// Save captured SVG markup, or fetch the original bytes of an accessible resource.
+async function downloadResource(url: string | undefined, svg: string | undefined, notify: (message: string) => void) {
+  const safe = resourceURL(url);
+  if (svg) { saveBlob(new Blob([svg], { type: "image/svg+xml" }), "layr-icon.svg"); return; }
+  if (!safe) return;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    // Only a deliberate Download click fetches original bytes. No canvas or re-encoding.
+    const response = await fetch(safe, { credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
+    if (!response.ok || response.type === "opaque") throw new Error("Unavailable resource");
+    const blob = await response.blob();
+    if (!blob.type.startsWith("image/") && !blob.type.startsWith("application/octet-stream")) throw new Error("Not an image resource");
+    let filename = "layr-image";
+    try { filename = new URL(safe).pathname.split("/").pop() || filename; } catch { /* Use fallback. */ }
+    if (safe.startsWith("data:")) filename = `layr-image.${blob.type.split("/")[1]?.replace("svg+xml", "svg") || "bin"}`;
+    saveBlob(blob, filename.replace(/[^\w. -]/g, "_").slice(0, 120));
+  } catch { notify("Download unavailable. Open the original image to save it from the browser."); }
+  finally { clearTimeout(timer); }
+}
+
 function ResourceActions({ url, svg, name, onCopy, notify }: { url?: string; svg?: string; name: string; onCopy: CopyHandler; notify: (message: string) => void }) {
   const safe = resourceURL(url);
   const [downloading, setDownloading] = useState(false);
   async function download() {
-    if (svg) { saveBlob(new Blob([svg], { type: "image/svg+xml" }), "layr-icon.svg"); return; }
-    if (!safe) return;
     setDownloading(true);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 15000);
-    try {
-      // Only a deliberate Download click fetches original bytes. No canvas or re-encoding.
-      const response = await fetch(safe, { credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
-      if (!response.ok || response.type === "opaque") throw new Error("Unavailable resource");
-      const blob = await response.blob();
-      if (!blob.type.startsWith("image/") && !blob.type.startsWith("application/octet-stream")) throw new Error("Not an image resource");
-      let filename = "layr-image";
-      try { filename = new URL(safe).pathname.split("/").pop() || filename; } catch { /* Use fallback. */ }
-      if (safe.startsWith("data:")) filename = `layr-image.${blob.type.split("/")[1]?.replace("svg+xml", "svg") || "bin"}`;
-      saveBlob(blob, filename.replace(/[^\w. -]/g, "_").slice(0, 120));
-    } catch { notify("Download unavailable. Open the original image to save it from the browser."); }
-    finally { clearTimeout(timer); setDownloading(false); }
+    try { await downloadResource(url, svg, notify); } finally { setDownloading(false); }
   }
   return <div className="resource-actions">
     {safe && <a className="text-button" href={safe} target="_blank" rel="noreferrer"><ExternalLink size={12} />Open {name}</a>}
@@ -75,4 +81,27 @@ export function MediaSections({ data, onCopy, notify }: { data: Inspection; onCo
       {icon.svg && <Section title="SVG markup" open={false}><CodeBlock text={icon.svg} label="Copy SVG markup" onCopy={onCopy} /></Section>}
     </div>)}</Section>}
   </>;
+}
+
+// The icon the selected element itself is: an <svg> (or a shape inside one),
+// an icon <img>, or an icon-font / pseudo-element glyph on the element.
+export function selectedIcon(data: Inspection): IconDetails | undefined {
+  const icon = data.icons?.[0];
+  if (!icon) return undefined;
+  if (icon.kind === "Inline SVG" || icon.kind === "SVG reference")
+    return data.tag === "svg" || data.path.split(" > ").some((segment) => /^svg\b/.test(segment)) ? icon : undefined;
+  if (icon.kind === "Image icon") return data.tag === "img" ? icon : undefined;
+  return icon;
+}
+
+export function SelectedIconActions({ icon, onCopy, notify }: { icon: IconDetails; onCopy: CopyHandler; notify: (message: string) => void }) {
+  const [downloading, setDownloading] = useState(false);
+  const canDownload = !!icon.svg || !!resourceURL(icon.url);
+  return <div className="summary-icon-actions" aria-label="Icon actions">
+    <button className="text-button" onClick={() => void onCopy(icon.svg ?? icon.html)}><Copy size={12} />{icon.svg ? "Copy SVG" : "Copy icon HTML"}</button>
+    {canDownload && <button className="text-button" disabled={downloading} onClick={() => {
+      setDownloading(true);
+      void downloadResource(icon.url, icon.svg, notify).finally(() => setDownloading(false));
+    }}><Download size={12} />{downloading ? "Downloading…" : icon.svg ? "Download SVG" : "Download icon"}</button>}
+  </div>;
 }

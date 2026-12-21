@@ -152,9 +152,7 @@ test("browser: Freeze Hover captures CSS tooltips, React portals, menus and clea
   await send({ type: "LAYR_SELECT_TEMPORARY", key: reactTarget.key });
   const react = (await get()).inspection;
   assert.equal(react.id, "react-tip"); assert.equal(react.hoverState.state, "open");
-  assert.ok(react.breadcrumb.some((node) => node.label.includes("react-tip")), "removed portals retain a readable ancestor path");
-  assert.match(react.tree.label, /react-tip/, "temporary snapshots retain their focused hierarchy");
-  assert.equal(react.navigationAvailable, false, "captured hierarchy does not claim to navigate unavailable nodes");
+  assert.match(react.path, /div#react-tip$/, "removed portals retain a readable ancestor path");
   assert.equal(react.computed.position, "fixed"); assert.ok(!JSON.stringify(react).includes("portal-secret"));
   await page.keyboard.press("Escape");
   assert.equal((await get()).frozen, false); assert.deepEqual((await get()).inspection, react);
@@ -318,17 +316,11 @@ test("browser: unified inspector captures states, conditional CSS, hierarchy, im
 
   await panel.getByText("HTML / Element details", { exact: true }).click();
   snapshot = await select("#tree", "section#tree");
-  assert.equal(snapshot.tree.children[0].children[0].text, "Nested label");
-  const tree = panel.getByLabel("Captured element hierarchy");
-  await tree.getByRole("button", { name: "Expand div#branch", exact: true }).click();
-  await tree.getByRole("button", { name: "span#leaf", exact: true }).click();
-  await panel.locator(".selected-name").filter({ hasText: "span#leaf" }).waitFor();
-  snapshot = await select("#tree", "section#tree");
+  assert.match(snapshot.path, /^html > body > .*section#tree$/);
+  assert.equal(await panel.getByText("DOM navigation", { exact: true }).count(), 0, "DOM navigation section is removed");
   await page.locator("#tree").evaluate((node) => node.remove());
   await panel.getByRole("switch", { name: "Inspection mode" }).click();
-  await tree.getByRole("button", { name: "Expand div#branch", exact: true }).click();
-  await tree.getByText("Nested label", { exact: true }).waitFor();
-  assert.deepEqual((await get()).inspection, snapshot, "expanding captured children and OFF do not mutate or discard the snapshot");
+  assert.deepEqual((await get()).inspection, snapshot, "DOM removal and OFF do not mutate or discard the snapshot");
   await panel.getByRole("switch", { name: "Inspection mode" }).click();
 
   snapshot = await select("#image", "img#image");
@@ -345,13 +337,22 @@ test("browser: unified inspector captures states, conditional CSS, hierarchy, im
   snapshot = await select("#broken", "img#broken");
   await panel.getByText("Preview unavailable", { exact: true }).waitFor();
   assert.equal(await panel.locator(".media-preview img").count(), 0, "failed previews never leave a broken image icon");
+  assert.equal(await panel.locator(".summary-icon-actions").count(), 0, "non-icon elements have no quick icon actions");
   snapshot = await select("#icon", "svg#icon");
   assert.equal(snapshot.icons[0].kind, "Inline SVG"); assert.ok(snapshot.icons[0].svg.includes("<path"));
   assert.ok(!snapshot.icons[0].html.includes("window.iconExecuted"), "icon markup is redacted before leaving the page");
-  await panel.getByRole("button", { name: "Copy SVG", exact: true }).click();
+  const iconSection = panel.locator(".media-item");
+  await iconSection.getByRole("button", { name: "Copy SVG", exact: true }).click();
   assert.equal(await panel.evaluate(() => navigator.clipboard.readText()), snapshot.icons[0].svg);
-  const [svgDownload] = await Promise.all([panel.waitForEvent("download"), panel.getByRole("button", { name: "Download SVG", exact: true }).click()]);
+  const [svgDownload] = await Promise.all([panel.waitForEvent("download"), iconSection.getByRole("button", { name: "Download SVG", exact: true }).click()]);
   assert.equal(await readFile(await svgDownload.path(), "utf8"), snapshot.icons[0].svg);
+  // The same actions sit in the selected-element summary when the selection is an SVG.
+  const quick = panel.locator(".summary-icon-actions");
+  await panel.evaluate(() => navigator.clipboard.writeText(""));
+  await quick.getByRole("button", { name: "Copy SVG", exact: true }).click();
+  assert.equal(await panel.evaluate(() => navigator.clipboard.readText()), snapshot.icons[0].svg, "summary Copy SVG copies the icon markup");
+  const [quickDownload] = await Promise.all([panel.waitForEvent("download"), quick.getByRole("button", { name: "Download SVG", exact: true }).click()]);
+  assert.equal(await readFile(await quickDownload.path(), "utf8"), snapshot.icons[0].svg, "summary Download SVG saves the icon");
   await panel.getByText("SVG markup", { exact: true }).click(); await panel.locator(".syntax-tag").first().waitFor();
   snapshot = await select("#ref-icon", "use"); assert.equal(snapshot.icons[0].kind, "SVG reference"); assert.equal(snapshot.icons[0].url, undefined, "local SVG symbols do not invent a URL");
   assert.ok(snapshot.icons[0].svg.includes("<symbol"), "accessible local SVG symbols are embedded in the SVG export");
@@ -360,6 +361,8 @@ test("browser: unified inspector captures states, conditional CSS, hierarchy, im
   assert.equal(snapshot.icons[0].width, undefined, "auto pseudo dimensions are left unknown rather than reported as zero");
   snapshot = await select("#content-image", "span#content-image"); assert.ok(snapshot.icons[0].url.endsWith("/pixel.png"), "pseudo-element content image URLs are captured");
   snapshot = await select("#font-icon", "span#font-icon"); assert.equal(snapshot.icons[0].kind, "Icon font");
+  await panel.locator(".summary-icon-actions").getByRole("button", { name: "Copy icon HTML", exact: true }).click();
+  assert.equal(await panel.evaluate(() => navigator.clipboard.readText()), snapshot.icons[0].html, "font icons offer a quick copy");
   snapshot = await select("#check", "input#check"); assert.equal(snapshot.states[":checked"], true); assert.ok(snapshot.stateRules.some((rule) => rule.selector === "#check:checked" && rule.active));
   assert.equal(await page.locator("#check").isChecked(), true, "inspection preserves checkbox state after canceled activation");
   const beforePrivate = requests.filter((url) => url.includes("token=")).length;
@@ -368,8 +371,7 @@ test("browser: unified inspector captures states, conditional CSS, hierarchy, im
   assert.equal(await panel.getByRole("link", { name: "Open Image", exact: true }).count(), 0);
   assert.equal(await panel.getByRole("button", { name: "Download Image", exact: true }).count(), 0);
   assert.equal(requests.filter((url) => url.includes("token=")).length, beforePrivate, "redacted resource URLs are never requested by the panel");
-  snapshot = await select("#large", "div#large"); assert.equal(snapshot.htmlTruncated, true); assert.ok(snapshot.tree.children.length <= 120);
-  assert.ok(snapshot.notes.some((note) => note.includes("2,000 nodes")), "large subtrees are bounded before cloning");
+  snapshot = await select("#large", "div#large"); assert.equal(snapshot.htmlTruncated, true);
   await panel.setViewportSize({ width: 280, height: 900 });
   assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector(".inspector-content").scrollWidth <= document.querySelector(".inspector-content").clientWidth), true, "inspector fits 280px without a horizontal page scrollbar");
   await mkdir("test-results", { recursive: true }); await panel.screenshot({ path: "test-results/panel-unified-narrow.png" });
@@ -857,7 +859,7 @@ test(
     assert.equal(state.inspection.computed["--fixture-accent"], "#80adff");
     assert.equal(state.inspection.selector, "#target");
     assert.equal(state.inspection.rect.width, 240);
-    assert.equal(state.inspection.breadcrumb.at(-1).label, "button#target.target.alpha");
+    assert.match(state.inspection.path, /> button#target\.target\.alpha$/);
     assert.ok(state.inspection.inherited.some((entry) => entry.rules.some((rule) => rule.declarations.some((item) => item.property === "--fixture-accent"))));
     assert.ok(state.inspection.rules.every((rule) => rule.declarations.every((item) => item.status === "unknown")), "incomplete CSSOM is never presented as a resolved cascade");
     assert.ok(
@@ -885,15 +887,14 @@ test(
         origin.includes("localhost"),
       ),
     );
-    assert.ok(
-      state.inspection.notes.some((note) => note.includes("@container")),
-    );
-    assert.ok(!state.inspection.notes.some((note) => note.includes("Nested")), "nested CSS is resolved, not omitted");
+    assert.ok(!state.inspection.rules.some((rule) => rule.declarations.some((item) => item.property === "opacity")), "@container rules are skipped");
+    assert.ok(!("notes" in state.inspection), "source coverage notes are no longer captured");
     assert.ok(state.inspection.stateRules.some((rule) => rule.selector === ".target:hover" && rule.declarations.some((item) => item.property === "text-decoration-line")),
       "nested &:hover rules are listed as state rules with their resolved selector");
     await page.locator("#link").click({ force: true });
-    await waitFor((state) => state.inspection?.id === "link");
+    state = await waitFor((state) => state.inspection?.id === "link");
     assert.ok(!page.url().includes("/navigated"));
+    assert.equal(state.inspection.link, `http://127.0.0.1:${port}/navigated`, "anchors capture their resolved href");
 
     await page.locator("#password").click({ force: true });
     state = await waitFor((state) => state.inspection?.id === "password");
@@ -917,10 +918,6 @@ test(
     assert.doesNotMatch(JSON.stringify(state), /private@example\.com|fixture-private-token|hidden-secret|textarea-secret|editable-secret|link-secret|fragment-secret|script-secret|event-secret|credentials|css-secret/);
     assert.ok(!JSON.stringify(state).includes("image-secret"));
     assert.equal(imageRequests.length, 1, "sanitizing HTML never loads cloned or redacted image URLs");
-    const removedKey = state.inspection.children[0].key;
-    await page.locator("#email").evaluate((element) => element.remove());
-    state = await send({ type: "LAYR_NAVIGATE", key: removedKey });
-    assert.equal(state.inspection.id, "private-info", "detached navigation targets preserve the snapshot");
 
     await page.locator("#duplicates span").nth(1).click({ force: true });
     state = await waitFor((state) => state.inspection?.text === "Second");
@@ -941,14 +938,10 @@ test(
     assert.ok(
       state.inspection.rules.some((rule) => rule.selector === "button"),
     );
-    state = await send({ type: "LAYR_NAVIGATE", key: state.inspection.breadcrumb.at(-2).key });
-    assert.equal(state.inspection.id, "shadow-host", "parent navigation crosses an open shadow root");
-    assert.ok(state.inspection.children.some((child) => child.label === "button#shadow-button"));
+    assert.match(state.inspection.path, /div#shadow-host > button#shadow-button$/, "the DOM path crosses an open shadow root");
     await page.locator("#frame").click({ force: true });
     state = await waitFor((state) => state.inspection?.id === "frame");
-    assert.ok(
-      state.inspection.notes.some((note) => note.includes("Frame contents")),
-    );
+    assert.equal(state.inspection.link, undefined, "non-link elements have no link");
     await page.keyboard.press("Escape");
     assert.equal((await get()).inspection.id, "frame", "Escape preserves selection; only Clear deletes it");
     await send({ type: "LAYR_CLEAR" });
@@ -989,15 +982,15 @@ test(
     await panel.locator(".box-model").waitFor();
     assert.match(await panel.locator(".box-content").innerText(), /196/, "border-box dimensions are converted to content-box dimensions");
     await panel.getByText("Unreadable stylesheets", { exact: true }).waitFor();
-    await panel.getByText("HTML / Element details", { exact: true }).click();
-    await panel.getByRole("button", { name: "Select parent", exact: true }).click();
-    await waitFor((state) => state.inspection?.tag === "body");
-    await panel.locator(".children-navigation summary").click();
-    await panel.locator(".child-list").getByRole("button", { name: "button#target.target.alpha", exact: true }).click();
+    assert.equal(await panel.getByText("Source coverage", { exact: true }).count(), 0, "Source coverage section is removed");
+    assert.equal(await panel.locator(".summary-link").count(), 0, "non-link elements show no link row");
+    await page.locator("#link").click({ force: true });
+    await waitFor((state) => state.inspection?.id === "link");
+    const summaryLink = panel.locator(".summary-link a");
+    await summaryLink.waitFor();
+    assert.equal(await summaryLink.getAttribute("href"), `http://127.0.0.1:${port}/navigated`, "the panel shows an openable link for anchors");
+    await page.locator("#target").click({ force: true });
     await waitFor((state) => state.inspection?.id === "target");
-    await panel.locator(".selected-name").filter({ hasText: "button#target" }).waitFor();
-    await panel.getByRole("navigation", { name: "DOM breadcrumb path" }).getByRole("button", { name: "body", exact: true }).click();
-    await waitFor((state) => state.inspection?.tag === "body");
     await page.locator("#target").click({ force: true });
     await panel.locator(".selected-name").filter({ hasText: "button#target" }).waitFor();
     const panelCdp = await context.newCDPSession(panel);
@@ -1390,8 +1383,6 @@ test("browser: frozen snapshots survive OFF, dropdown dismissal, DOM removal, re
   assert.deepEqual((await get()).inspection, captured);
   assert.equal(await search.inputValue(), "background-color", "turning OFF preserves the mounted search/filter");
   assert.equal(await panel.getByRole("button", { name: "Refresh inspection", exact: true }).isDisabled(), true);
-  await panel.getByText("HTML / Element details", { exact: true }).click();
-  assert.equal(await panel.getByRole("button", { name: "Select parent", exact: true }).isDisabled(), true);
   assert.equal(await page.locator("[data-layr-overlay]").count(), 0);
   assert.deepEqual(await listeners("window"), [], "OFF removes every Layr window event listener");
   assert.deepEqual(await listeners("document"), [], "OFF removes every Layr document event listener");
@@ -1406,6 +1397,7 @@ test("browser: frozen snapshots survive OFF, dropdown dismissal, DOM removal, re
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await panel.getByRole("button", { name: "Copy all computed CSS", exact: true }).click();
   assert.match(await panel.evaluate(() => navigator.clipboard.readText()), /background-color: rgb\(37, 99, 235\)/);
+  await panel.getByText("HTML / Element details", { exact: true }).click();
   await panel.getByText("Element HTML", { exact: true }).click();
   await panel.getByRole("button", { name: "Copy HTML", exact: true }).click();
   assert.equal(await panel.evaluate(() => navigator.clipboard.readText()), captured.html);
